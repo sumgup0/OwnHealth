@@ -3700,7 +3700,8 @@ async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> 
     assert!(mcp_change_result_filter(std::slice::from_ref(&perm), &without_kind).is_none());
 
     let no_perm_out = render_review_item_for_test(&mut conn, &[], &with_kind)
-        .await?
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .expect("accepted item renders");
     assert_eq!(
         no_perm_out["result_ids"],
@@ -3708,7 +3709,8 @@ async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> 
         "accepted mcp_change with no matching permission must fail closed to []: {no_perm_out}"
     );
     let no_kind_out = render_review_item_for_test(&mut conn, std::slice::from_ref(&perm), &without_kind)
-        .await?
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .expect("accepted item without record_kind renders");
     assert_eq!(
         no_kind_out["result_ids"],
@@ -3716,7 +3718,8 @@ async fn mcp_change_result_filter_fails_closed_without_perm_or_record_kind() -> 
         "accepted mcp_change without record_kind must fail closed to []: {no_kind_out}"
     );
     let ok_out = render_review_item_for_test(&mut conn, std::slice::from_ref(&perm), &with_kind)
-        .await?
+        .await
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?
         .expect("accepted item with permission and record_kind renders");
     assert_eq!(ok_out["result_ids"], json!([result_id]), "{ok_out}");
     Ok(())

@@ -395,5 +395,11 @@ test('codedText renders cycle_document_conflict with translated doc_type and ret
 
 		const retracted = codedText('cycle_document_conflict', { doc_type: 'wearables', retracted: true }, words);
 		assert.equal(retracted, table.cy_err_cycle_document_conflict_retracted, `${lang.code}: retracted copy`);
+
+		const pending = codedText('cycle_intake_pending', { doc_type: 'cgm', pending: true }, words);
+		assert.ok(pending, `${lang.code}: pending conflict must render`);
+		assert.ok(pending.includes(table.i2_dt_cgm), `${lang.code}: pending must include translated doc_type: ${pending}`);
+		assert.ok(!pending.includes('{doc_type}'), `${lang.code}: pending must format doc_type: ${pending}`);
+		assert.notEqual(pending, active, `${lang.code}: pending copy must differ from filed-in-Documents copy`);
 	}
 });

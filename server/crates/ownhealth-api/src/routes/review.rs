@@ -1061,10 +1061,8 @@ pub async fn render_review_item_for_test(
     conn: &mut PgConnection,
     perms: &[Permission],
     item: &ReviewItem,
-) -> ownhealth_core::Result<Option<Value>> {
-    item_out(conn, perms, item, &ReviewBatch::default())
-        .await
-        .map_err(|_| ownhealth_core::Error::Invalid("item_out failed".into()))
+) -> Result<Option<Value>, crate::routes::auth::Fail> {
+    item_out(conn, perms, item, &ReviewBatch::default()).await
 }
 
 #[cfg(test)]

@@ -750,40 +750,67 @@ async fn import_preview(
 fn cycle_document_conflict_error(doc_type: Option<&str>, retracted: bool) -> ApiError {
     let kind = doc_type.unwrap_or("other");
     let message = if retracted {
-        "This file was removed from Documents earlier, so it can't be imported into Cycle; export the file again from your app."
+        "This file was removed from Documents earlier. Cycle can't import the same file under a second type."
             .to_string()
     } else {
-        format!("This file is already filed as {kind} in Documents; delete it there first to import it into Cycle.")
+        format!(
+            "This file is already filed in Documents as {kind}. Cycle can't import the same file under a second type."
+        )
     };
     ApiError::new(StatusCode::CONFLICT, "cycle_document_conflict", message)
         .with("doc_type", json!(kind))
         .with("retracted", json!(retracted))
 }
 
+fn cycle_intake_pending_error(doc_type: &str) -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "cycle_intake_pending",
+        format!("This file is being imported as {doc_type}. Check that import's result before trying again."),
+    )
+    .with("doc_type", json!(doc_type))
+    .with("pending", json!(true))
+}
+
+async fn write_conflict_audit(
+    rt: &Runtime,
+    caller: &Principal,
+    perm: &Permission,
+    resource_type: &str,
+    resource_id: String,
+) -> Result<(), ApiError> {
+    let ev = audit_event(caller, perm, "read", resource_type, &[resource_id]);
+    let mut tx = rt.pool.begin().await?;
+    write_audit(&mut tx, &ev).await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 fn intake_job_doc_type(kind: &str) -> &'static str {
-    if ownhealth_devices::WEARABLE_JOBS.contains(&kind) {
+    if kind == ownhealth_devices::cgm_csv::JOB {
+        "cgm"
+    } else if ownhealth_devices::WEARABLE_JOBS.contains(&kind) {
         ownhealth_core::documents::WEARABLES_DOC_TYPE
     } else if kind == "import.genome_facts" {
         "genomics"
-    } else if kind == ownhealth_imaging::import::JOB {
-        "imaging_report"
     } else {
         "other"
     }
 }
 
-/// Refuse a Cycle import when a queued or running non-cycle intake job already claims the same
-/// `(profile, sha256)` bytes. Runs under the profile+hash blob write lock (`ClaimMode::WriteAlone`)
-/// and applies the same visibility gate as `GET /api/jobs` before returning `409`, so a caller who
-/// cannot see the queued job gets the generic `404 Unknown document.` instead.
-async fn ensure_no_conflicting_intake_job(
+/// Check whether a queued or running non-cycle intake job already claims the same `(profile, sha256)`
+/// bytes. Runs under the profile+hash blob write lock (`ClaimMode::WriteAlone`) and applies the same
+/// visibility gate as `GET /api/jobs`: if any matching job is hidden from the caller, returns the
+/// generic `404 Unknown document.`; otherwise returns `Ok(Some((job_id, doc_type)))` for the newest
+/// visible matching job so `import_commit` can roll back, audit the read, and answer `409`.
+async fn conflicting_intake_job(
     conn: &mut PgConnection,
     caller: &Principal,
     perm: &Permission,
     sha: &str,
-) -> Result<(), ApiError> {
-    let jobs: Vec<(String, Option<String>)> = sqlx::query_as(
-        "select kind, payload->>'document_id'
+) -> Result<Option<(i64, &'static str)>, ApiError> {
+    let jobs: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+        "select id, kind, payload->>'document_id'
          from job
          where state in ('queued', 'running')
            and kind like 'import.%'
@@ -805,39 +832,69 @@ async fn ensure_no_conflicting_intake_job(
     .bind(sha.to_ascii_lowercase())
     .fetch_all(&mut *conn)
     .await?;
-    let Some((kind, doc_id_str)) = jobs.into_iter().next() else {
-        return Ok(());
-    };
-    let doc_id = doc_id_str.as_deref().and_then(|s| Uuid::parse_str(s).ok());
-    let visible = match ownhealth_mcp::review_shown::job_reader(&kind, doc_id_str.is_some()) {
-        ownhealth_mcp::review_shown::JobReader::Scope(scope) => perm.own_only().has(scope),
-        ownhealth_mcp::review_shown::JobReader::Document => match doc_id {
-            Some(id) => match super::documents::visible_document(&mut *conn, caller, id, None, true).await {
-                Ok(_) => true,
-                Err(err) if matches!(err.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => false,
-                Err(err) => return Err(err),
-            },
-            None => false,
-        },
-        ownhealth_mcp::review_shown::JobReader::Nobody => false,
-        ownhealth_mcp::review_shown::JobReader::Profile => {
-            if kind == "import.genome_facts" {
-                perm.own_only().has("read:genome")
-            } else {
-                perm.own_only().has("read:records")
-            }
-        }
-    };
-    if !visible {
-        return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
+    if jobs.is_empty() {
+        return Ok(None);
     }
-    Err(cycle_document_conflict_error(Some(intake_job_doc_type(&kind)), false))
+    let mut newest_visible: Option<(i64, String)> = None;
+    for (job_id, kind, doc_id_str) in jobs {
+        let doc_id = doc_id_str.as_deref().and_then(|s| Uuid::parse_str(s).ok());
+        let visible = match ownhealth_mcp::review_shown::job_reader(&kind, doc_id_str.is_some()) {
+            ownhealth_mcp::review_shown::JobReader::Scope(scope) => perm.own_only().has(scope),
+            ownhealth_mcp::review_shown::JobReader::Document => match doc_id {
+                Some(id) => {
+                    let row: Option<(Option<Uuid>, Option<String>, Value)> =
+                        sqlx::query_as("select profile_id, doc_type, flags from document where id = $1")
+                            .bind(id)
+                            .fetch_optional(&mut *conn)
+                            .await?;
+                    match row {
+                        Some((existing_profile_id, existing_doc_type, existing_flags))
+                            if existing_profile_id == Some(perm.profile.id) =>
+                        {
+                            let cgm = existing_flags.get("cgm_csv").is_some();
+                            let doc_scope = ownhealth_core::documents::scope_for(existing_doc_type.as_deref(), cgm);
+                            if !perm.own_only().has(doc_scope) {
+                                false
+                            } else {
+                                match super::documents::visible_document(&mut *conn, caller, id, None, true).await {
+                                    Ok(_) => true,
+                                    Err(err) if matches!(err.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) => {
+                                        false
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                        }
+                        _ => false,
+                    }
+                }
+                None => false,
+            },
+            ownhealth_mcp::review_shown::JobReader::Nobody => false,
+            ownhealth_mcp::review_shown::JobReader::Profile => {
+                if kind == "import.genome_facts" {
+                    perm.own_only().has("read:genome")
+                } else {
+                    perm.own_only().has("read:records")
+                }
+            }
+        };
+        if !visible {
+            return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
+        }
+        if newest_visible.is_none() {
+            newest_visible = Some((job_id, kind));
+        }
+    }
+    Ok(newest_visible.map(|(id, kind)| (id, intake_job_doc_type(&kind))))
 }
 
 /// After `create_document` reuses (or reactivates) an existing document row on this profile, verify
 /// the caller may open and change that exact row under the Documents gate (otherwise return the
-/// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it)
-/// and refuse with `409 Conflict` if it is already filed as a non-cycle document type.
+/// generic `404 Unknown document.` so the transaction rolls back without revealing or altering it).
+/// Returns `Ok(None)` when the row is a reusable `cycle` document, or `Ok(Some((doc_type, retracted)))`
+/// when it is already filed as another type so `import_commit` can roll back, audit the read, and
+/// refuse with `409 Conflict`.
 ///
 /// Per-profile `(profile, sha256)` deduplication inherently distinguishes a hidden match (`404`)
 /// from a new file (`201`) for a caller who already possesses the exact bytes and has profile write
@@ -848,7 +905,7 @@ async fn ensure_can_reuse_existing_document(
     perm: &Permission,
     doc_id: Uuid,
     reactivated: bool,
-) -> Result<(), ApiError> {
+) -> Result<Option<(Option<String>, bool)>, ApiError> {
     let existing: Option<(Option<Uuid>, Option<String>, Value, String)> =
         sqlx::query_as("select profile_id, doc_type, flags, status from document where id = $1")
             .bind(doc_id)
@@ -874,9 +931,9 @@ async fn ensure_can_reuse_existing_document(
     }
     if existing_doc_type.as_deref() != Some(CYCLE_DOC_TYPE) {
         let retracted = reactivated || existing_status == "retracted";
-        return Err(cycle_document_conflict_error(existing_doc_type.as_deref(), retracted));
+        return Ok(Some((existing_doc_type, retracted)));
     }
-    Ok(())
+    Ok(None)
 }
 
 fn no_write_import_response(
@@ -1009,7 +1066,11 @@ async fn import_commit(
             tx.commit().await?;
             return Ok(no_write_import_response(&plan, &body.resolutions));
         }
-        ensure_no_conflicting_intake_job(&mut tx, &caller.0, &perm, &sha).await?;
+        if let Some((job_id, doc_type)) = conflicting_intake_job(&mut tx, &caller.0, &perm, &sha).await? {
+            tx.rollback().await?;
+            write_conflict_audit(&rt, &caller.0, &perm, "job", job_id.to_string()).await?;
+            return Err(cycle_intake_pending_error(doc_type));
+        }
         if ownhealth_core::blobs::land_staged_held(&mut tx, claim, &hold, &mut staged)
             .await?
             .is_none()
@@ -1032,7 +1093,13 @@ async fn import_commit(
             {
                 return Err(ApiError::new(StatusCode::NOT_FOUND, "unknown", "Unknown document."));
             }
-            ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, doc.id, doc.reactivated).await?;
+            if let Some((existing_doc_type, retracted)) =
+                ensure_can_reuse_existing_document(&mut tx, &caller.0, &perm, doc.id, doc.reactivated).await?
+            {
+                tx.rollback().await?;
+                write_conflict_audit(&rt, &caller.0, &perm, "document", doc.id.to_string()).await?;
+                return Err(cycle_document_conflict_error(existing_doc_type.as_deref(), retracted));
+            }
         }
         sqlx::query(
             "update document set doc_type = $2, flags = flags || jsonb_build_object('sensitive', true) where id = $1",

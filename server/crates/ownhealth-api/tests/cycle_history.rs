@@ -6174,13 +6174,23 @@ async fn cr_import_refuses_reusing_existing_cgm_document_with_409() -> R {
     assert!(
         body["detail"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("delete it there first")),
-        "active 409 must tell the caller how to resolve it: {body}"
+            .is_some_and(|m| m.contains("under a second type") && !m.contains("delete it")),
+        "active 409 must explain the conflict without advising deletion: {body}"
     );
     let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+    assert_eq!(
+        audits_after,
+        audits_before + 1,
+        "authorized 409 must write exactly one audit_event row"
+    );
+    let (res_type, res_ids): (Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("select resource_type, resource_ids from audit_event order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(res_type.as_deref(), Some("document"));
+    assert_eq!(res_ids, Some(vec![cgm_doc.id.to_string()]));
 
     // CGM document stays completely untouched and no cycle rows were written.
     let (doc_type, flags, status, profile_id): (Option<String>, Value, String, Option<Uuid>) =
@@ -6272,13 +6282,23 @@ async fn cr_import_refuses_reusing_retracted_cgm_document_with_409() -> R {
     assert!(
         body["detail"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("removed from Documents earlier") && m.contains("export the file again")),
-        "retracted 409 must tell the caller how to resolve it: {body}"
+            .is_some_and(|m| m.contains("removed from Documents earlier") && m.contains("under a second type")),
+        "retracted 409 must explain the retracted conflict: {body}"
     );
     let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+    assert_eq!(
+        audits_after,
+        audits_before + 1,
+        "authorized retracted 409 must write exactly one audit_event row"
+    );
+    let (res_type, res_ids): (Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("select resource_type, resource_ids from audit_event order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(res_type.as_deref(), Some("document"));
+    assert_eq!(res_ids, Some(vec![cgm_doc.id.to_string()]));
 
     let (status, doc_type): (String, Option<String>) =
         sqlx::query_as("select status, doc_type from document where id = $1")
@@ -6807,7 +6827,17 @@ async fn cr_import_refuses_reusing_null_doc_type_document_with_409() -> R {
     let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+    assert_eq!(
+        audits_after,
+        audits_before + 1,
+        "authorized NULL doc_type 409 must write exactly one audit_event row"
+    );
+    let (res_type, res_ids): (Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("select resource_type, resource_ids from audit_event order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(res_type.as_deref(), Some("document"));
+    assert_eq!(res_ids, Some(vec![doc.id.to_string()]));
 
     let doc_type: Option<String> = sqlx::query_scalar("select doc_type from document where id = $1")
         .bind(doc.id)
@@ -6938,13 +6968,29 @@ async fn cr_import_refuses_file_with_queued_cgm_job_and_job_succeeds_after() -> 
         StatusCode::CONFLICT,
         "Cycle import must refuse a file with a queued CGM intake job with 409: {body}"
     );
-    assert_eq!(body["detail"]["code"], "cycle_document_conflict", "{body}");
-    assert_eq!(body["detail"]["doc_type"], "wearables", "{body}");
-    assert_eq!(body["detail"]["retracted"], false, "{body}");
+    assert_eq!(body["detail"]["code"], "cycle_intake_pending", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "cgm", "{body}");
+    assert_eq!(body["detail"]["pending"], true, "{body}");
+    assert!(
+        body["detail"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("being imported") && m.contains("Check that import's result")),
+        "pending 409 must explain the in-flight import: {body}"
+    );
     let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
         .fetch_one(&a.rt.pool)
         .await?;
-    assert_eq!(audits_after, audits_before, "409 refusal must not write an audit_event");
+    assert_eq!(
+        audits_after,
+        audits_before + 1,
+        "authorized pending 409 must write exactly one audit_event row"
+    );
+    let (res_type, res_ids): (Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("select resource_type, resource_ids from audit_event order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(res_type.as_deref(), Some("job"));
+    assert_eq!(res_ids, Some(vec![job_id.to_string()]));
 
     // The queued CGM job now runs and files its own wearables document.
     let kinds = ["import.cgm_csv".to_string()];
@@ -7103,5 +7149,120 @@ async fn cr_mcp_list_cycle_entries_filters_before_gate_and_pages_after_gate() ->
         "hidden newer row must not consume the limit=1 slot: {paged}"
     );
     assert_eq!(recs[0]["fields"]["date"], "2026-07-13", "{paged}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn cr_import_commit_waits_for_inflight_cgm_intake_blob_lock() -> R {
+    use ownhealth_core::blobs::{BlobOwner, ClaimMode, claim_writes};
+    use ownhealth_core::documents::{StoredFile, dispatch_classified_upload_in_zone};
+
+    ownhealth_devices::register();
+    let a = app().await?;
+    let alex = a.family.profile("alex");
+    let csv = concat!(
+        "Index,Timestamp (YYYY-MM-DDThh:mm:ss),Event Type,Event Subtype,Patient Info,Device Info,",
+        "Source Device ID,Glucose Value (mg/dL),Insulin Value (u),Carb Value (grams),Duration (hh:mm:ss),",
+        "Glucose Rate of Change (mg/dL/min),Transmitter Time (Long Integer),Transmitter ID,date,flow\n",
+        "1,2026-07-29T10:00:00,EGV,,,,iOS G7,118,,,,,3456000,7Q2RLX,2026-07-29,light\n"
+    );
+
+    // Preview first to get a valid fingerprint before the intake transaction holds the blob lock.
+    let (s, prev) = post_as(
+        &a,
+        "alex",
+        "/profiles/alex/cycle/import/preview",
+        json!({"csv": csv, "filename": "clarity-race.csv"}),
+    )
+    .await?;
+    assert_eq!(s, StatusCode::OK, "{prev}");
+    let fp = prev["fingerprint"].as_str().context("fp")?.to_string();
+
+    let mut c = a.rt.pool.acquire().await?;
+    let alex_cookie = create_session(&mut c, a.family.user("alex"), None, None, "passkey").await?;
+    drop(c);
+
+    // Simulate an in-flight CGM intake transaction holding ClaimMode::Write on (alex, sha) while
+    // enqueueing import.cgm_csv, held open before commit.
+    let sha = a.rt.blobs.put_bytes(BlobOwner::Profile(alex), csv.as_bytes())?;
+    let stored = [StoredFile {
+        filename: "clarity-race.csv".into(),
+        sha256: sha.clone(),
+        size: csv.len() as i64,
+    }];
+    let mut intake_tx = a.rt.pool.begin().await?;
+    let holder = backend_pid(&mut intake_tx).await?;
+    let _claim = claim_writes(
+        &mut intake_tx,
+        &[(BlobOwner::Profile(alex), sha.as_str())],
+        ClaimMode::Write,
+    )
+    .await?;
+    let dispatched = dispatch_classified_upload_in_zone(
+        &mut intake_tx,
+        a.family.household_id,
+        alex,
+        &stored,
+        &["dexcom_clarity_csv"],
+        Some("Europe/Madrid"),
+    )
+    .await?;
+    let job_id = dispatched["items"][0]["job_id"].as_i64().context("queued cgm job_id")?;
+
+    let audits_before: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+
+    // Spawn Cycle import_commit: with ClaimMode::WriteAlone it must block on the advisory blob lock
+    // held by intake_tx rather than running concurrently and filing a cycle document first.
+    let rt = a.rt.clone();
+    let payload = json!({
+        "csv": csv,
+        "filename": "clarity-race.csv",
+        "fingerprint": fp,
+        "resolutions": {},
+    });
+    let handle = tokio::spawn(async move {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/profiles/alex/cycle/import")
+            .header(header::COOKIE, format!("{COOKIE}={alex_cookie}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))?;
+        let res = ownhealth_api::router().with_state(rt).oneshot(request).await?;
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await?;
+        let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        anyhow::Ok((status, body))
+    });
+
+    let waiting = waits_for_holder(&a.rt.pool, holder, &["advisory"], &handle).await?;
+    let still_pending = !handle.is_finished();
+    intake_tx.commit().await?;
+    let (status, body) = join_with_timeout(handle).await?;
+
+    assert!(
+        waiting && still_pending,
+        "Cycle import_commit must wait on the in-flight intake blob lock (waiting={waiting}, still_pending={still_pending}, status={status}, body={body})"
+    );
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "after intake commits, Cycle import must see the queued CGM job and return 409: {body}"
+    );
+    assert_eq!(body["detail"]["code"], "cycle_intake_pending", "{body}");
+    assert_eq!(body["detail"]["doc_type"], "cgm", "{body}");
+    assert_eq!(body["detail"]["pending"], true, "{body}");
+
+    let audits_after: i64 = sqlx::query_scalar("select count(*) from audit_event")
+        .fetch_one(&a.rt.pool)
+        .await?;
+    assert_eq!(audits_after, audits_before + 1);
+    let (res_type, res_ids): (Option<String>, Option<Vec<String>>) =
+        sqlx::query_as("select resource_type, resource_ids from audit_event order by id desc limit 1")
+            .fetch_one(&a.rt.pool)
+            .await?;
+    assert_eq!(res_type.as_deref(), Some("job"));
+    assert_eq!(res_ids, Some(vec![job_id.to_string()]));
     Ok(())
 }
