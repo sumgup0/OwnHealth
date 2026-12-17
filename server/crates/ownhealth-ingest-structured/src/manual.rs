@@ -340,13 +340,15 @@ pub async fn prepare_manual_observation(
             })
     });
     let source_ucum = match input.previous {
-        Some(prev) if !identity_changed && prev.printed_unit.as_deref() == unit => {
-            normalize::stored_value_ucum(&mut *conn, prev).await?
-        }
+        Some(prev) if prev.printed_unit.as_deref() == unit => normalize::stored_value_ucum(&mut *conn, prev).await?,
         _ => None,
     };
+    let prev_unit_ucum = input
+        .previous
+        .filter(|prev| prev.printed_unit.as_deref() == unit)
+        .and_then(|prev| prev.unit_ucum.as_deref());
     let carried_ucum = normalize::carried_ucum_for(source_ucum.as_deref(), unit);
-    let unit_input = normalize::UnitInput::from_pair(source_ucum.as_deref(), unit);
+    let unit_input = normalize::UnitInput::from_pair(source_ucum.as_deref().or(prev_unit_ucum), unit);
     let keep_prev_identity = prev_with_basis.as_ref().is_some_and(|(_, b)| b.keep_identity) && !identity_changed;
     let (basis, resolved, printed_range) = if let Some(text) = typed_range {
         let mut basis = normalize::read_basis(normalize::BoundsSource::Typed, unit_input, &lang);

@@ -1263,10 +1263,18 @@ pub fn value_ucum(source: ValueSource<'_>, reviewed: ReviewedUnit<'_>) -> Option
     {
         return edited.ucum.clone();
     }
-    let sent = source
+    let Some(sent) = source
         .resource
         .and_then(|res| sent_ucum(res, source.part, source.loinc))
-        .or_else(|| source.carried_ucum.map(str::to_string))?;
+        .or_else(|| source.carried_ucum.map(str::to_string))
+    else {
+        let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
+            return None;
+        };
+        let display_ucum = crate::units::read_unit(display, crate::units::UnitOrigin::Display)?;
+        let stored_ucum = crate::units::read_unit(unit_ucum, crate::units::UnitOrigin::UcumCode)?;
+        return (stored_ucum != display_ucum).then_some(stored_ucum);
+    };
     let ReviewedUnit::Stored { unit_ucum, display } = reviewed else {
         return Some(sent);
     };
@@ -1372,7 +1380,7 @@ fn reread_basis(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<Option<(Re
     let Some(pr) = row.printed_ref_range.filter(|s| !s.trim().is_empty()) else {
         return Ok(None);
     };
-    if row.basis.source == BoundsSource::Typed && parse_typed_bounds_text(pr, row.basis.unit.as_deref()).is_some() {
+    if row.basis.source == BoundsSource::Typed && crate::text::parse_manual_range(pr).is_some() {
         return Ok(None);
     }
     let lang = row.basis.lang.as_str();
@@ -1411,7 +1419,7 @@ fn decide(row: &RangeInput<'_>, ctx: &JudgingContext) -> Result<(RangeOutcome, O
 
     if let Some(pr) = printed {
         let typed = (basis.source == BoundsSource::Typed)
-            .then(|| parse_typed_bounds_text(pr, range_unit))
+            .then(|| crate::text::parse_manual_range(pr))
             .flatten();
         if let Some(m) = typed {
             check = Some(inverted(&m).unwrap_or_else(|| Check::pass("range")));
@@ -1823,10 +1831,7 @@ fn parse_typed_bounds_text(text: &str, value_unit: Option<&str>) -> Option<RefRa
     {
         return None;
     }
-    let tail_unit = crate::units::read_unit(Some(tail), crate::units::UnitOrigin::Display)?;
-    if !crate::units::same_scale(Some(&tail_unit), value_unit) {
-        return None;
-    }
+    let _ = value_unit;
     crate::text::parse_manual_range(prefix.trim())
 }
 
@@ -1965,9 +1970,11 @@ pub fn judge<'c>(
                 // printed or typed bounds of a row with no basis were read in the pre-edit value's unit
                 (None, None) => {
                     if edited.unit {
-                        match UnitInput::from_pair(
-                            edited.previous_unit_ucum.as_deref(),
-                            edited.previous_display.as_deref(),
+                        match UnitInput::from_stored(
+                            edited
+                                .previous_unit_ucum
+                                .as_deref()
+                                .or(edited.previous_display.as_deref()),
                         )
                         .and_then(UnitInput::resolve)
                         {
@@ -2450,7 +2457,7 @@ pub async fn rederive(conn: &mut PgConnection, profile_id: Option<Uuid>, since: 
                 &mut *conn,
                 &LayerIn {
                     printed_name: &r.printed_name,
-                    unit: UnitInput::from_pair(source.as_deref(), r.printed_unit.as_deref()),
+                    unit: UnitInput::from_pair(source.as_deref().or(r.unit_ucum.as_deref()), r.printed_unit.as_deref()),
                     value_num: r.value_num,
                     value_cmp: r.value_cmp.as_deref(),
                     value_code: r.value_code.as_deref(),

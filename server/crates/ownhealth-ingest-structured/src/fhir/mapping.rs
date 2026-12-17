@@ -698,14 +698,6 @@ pub fn ref_ranges(src: &Value) -> Vec<SentRange> {
             };
             let unitless_bounds = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_UNITLESS_EXTENSION);
             let inactive = has_bool_ext(ownhealth_core::fhir::local::REF_BASIS_INACTIVE_EXTENSION);
-            let inactive_text = extensions.iter().find_map(|e| {
-                (e.get("url").and_then(Value::as_str)
-                    == Some(ownhealth_core::fhir::local::REF_BASIS_INACTIVE_TEXT_EXTENSION))
-                .then(|| e.get("valueString").and_then(Value::as_str))
-                .flatten()
-                .map(str::to_string)
-            });
-            let text = text.or(inactive_text);
             SentRange {
                 text,
                 low,

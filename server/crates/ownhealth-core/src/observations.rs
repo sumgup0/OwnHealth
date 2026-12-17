@@ -679,25 +679,17 @@ mod edit {
 /// Shared by `tables::fold` and every writer (`ObservationEdit`, `normalize_with_previous`,
 /// `manual`) so identity-change comparisons always match alias resolution.
 pub fn fold_printed_name(text: &str) -> String {
-    use std::sync::LazyLock;
-
-    use regex::Regex;
     use unicode_normalization::UnicodeNormalization;
     use unicode_normalization::char::canonical_combining_class;
 
-    static SPACE_AROUND_PUNCT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\s*([/(),:])\s*").expect("static regex"));
-    static SPACES: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[\s_]+").expect("static regex"));
-
     let s = text.replace(['µ', 'μ'], "u").replace('ß', "ss");
     let s: String = s.nfkd().filter(|c| canonical_combining_class(*c) == 0).collect();
-    let s = s.to_lowercase();
-    let s = s.replace('œ', "oe").replace(['–', '−'], "-").replace('\u{a0}', " ");
-    let s = SPACE_AROUND_PUNCT.replace_all(&s, "$1");
-    let s = SPACES.replace_all(&s, " ");
-    s.trim_matches(|c| " .:*".contains(c))
-        .replace("( ", "(")
-        .replace(" )", ")")
+    let s = s
+        .to_lowercase()
+        .replace('œ', "oe")
+        .replace(['–', '−'], "-")
+        .replace('\u{a0}', " ");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// True when two printed observation names are the same after [`fold_printed_name`].
@@ -852,17 +844,13 @@ impl ObservationEdit {
             // display edited with no code sent drops the old code, which named the old display
             edited.ucum = self.unit_ucum.clone().flatten().filter(|c| !c.trim().is_empty());
             edited.display_unit_sent = self.printed_unit.is_some();
-            let prev_printed_unit = obs.printed_unit.clone();
             obs.printed_unit = match (&self.printed_unit, &ucum) {
                 (Some(d), _) => d.clone(),
-                (None, Some(_)) if archive_reexpression => obs.printed_unit,
                 (None, Some(code)) => code.clone(),
                 (None, None) => obs.printed_unit,
             };
             obs.unit_ucum = edited.ucum.clone();
-            if obs.printed_unit != prev_printed_unit {
-                mark("printed_unit");
-            }
+            mark("printed_unit");
             mark("unit_ucum");
         }
         // the range: typed bounds are a typed range, a new text is read as printed.
